@@ -19,6 +19,12 @@ export interface Habit {
   created: string;
   archived: boolean;
   colour: number;
+  /** Goals it had before, oldest first, so changing one doesn't rewrite the days already lived. */
+  past?: { until: string; goal: Goal; target: number }[];
+  /** Days that don't count: sick, travelling, a holiday. */
+  skips?: string[];
+  /** "HH:MM" for the calendar reminder. */
+  remind?: string;
 }
 
 export const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -31,9 +37,44 @@ export const addDays = (k: string, n: number) => {
 /** Monday of the week containing k. */
 export const weekStart = (k: string) => addDays(k, -((parse(k).getDay() + 6) % 7));
 
-export const done = (h: Habit, k: string) => (h.log[k] ?? 0) >= h.target;
-/** Whether the habit is meant to happen on that day (weekly habits: any day). */
-export const scheduled = (h: Habit, k: string) => h.goal.kind === 'weekly' || h.goal.days.includes(parse(k).getDay());
+/** The goal that applied on a day. */
+export const ruleOn = (h: Habit, k: string): { goal: Goal; target: number } => h.past?.find((p) => k <= p.until) ?? h;
+export const done = (h: Habit, k: string) => (h.log[k] ?? 0) >= ruleOn(h, k).target;
+export const skipped = (h: Habit, k: string) => !!h.skips?.includes(k);
+/** Whether the habit is meant to happen on that day (weekly habits: any day). A skipped day only counts if it was done anyway. */
+export const scheduled = (h: Habit, k: string) => {
+  if (skipped(h, k) && !done(h, k)) return false;
+  const { goal } = ruleOn(h, k);
+  return goal.kind === 'weekly' || goal.days.includes(parse(k).getDay());
+};
+/** Where streaks can start from: when it was created, or last switched between "certain days" and "times a week". */
+export const countFrom = (h: Habit) => {
+  const other = h.past?.filter((p) => p.goal.kind !== h.goal.kind).at(-1);
+  return other ? addDays(other.until, 1) : h.created;
+};
+/** Times needed in the week starting `w`. Skipped days bring it down, to nothing if the whole week was skipped. */
+const needed = (h: Habit, w: string) => {
+  const { goal } = ruleOn(h, addDays(w, 6));
+  const free = Array.from({ length: 7 }, (_, i) => addDays(w, i)).filter((d) => !skipped(h, d)).length;
+  return Math.min(goal.kind === 'weekly' ? goal.times : 7, free);
+};
+type Week = 'met' | 'missed' | 'off';
+/** A week with every day skipped is neither met nor missed, nor is the part-week it was started in. */
+const weekIs = (h: Habit, w: string): Week => {
+  const need = needed(h, w);
+  if (need > 0 && doneInWeek(h, w) >= need) return 'met';
+  return need === 0 || w < countFrom(h) ? 'off' : 'missed';
+};
+
+/** Change a habit's goal from `today` on. Earlier days keep the goal they had. */
+export function changeGoal(h: Habit, goal: Goal, target: number, today: string): Habit {
+  if (target === h.target && JSON.stringify(goal) === JSON.stringify(h.goal)) return h;
+  const until = addDays(today, -1);
+  const last = h.past?.at(-1)?.until ?? '';
+  // nothing to protect if it was made, or already changed, today
+  const past = h.created > until || last >= until ? h.past : [...(h.past ?? []), { until, goal: h.goal, target: h.target }];
+  return { ...h, goal, target, ...(past ? { past } : {}) };
+}
 
 export const doneInWeek = (h: Habit, k: string) => {
   const s = weekStart(k);
@@ -44,21 +85,20 @@ export const doneInWeek = (h: Habit, k: string) => {
 
 /** Current streak: scheduled days in a row done (daily), or weeks in a row the target was met (weekly). */
 export function streak(h: Habit, today: string): { n: number; unit: 'day' | 'week' } {
+  const from = countFrom(h);
+  let n = 0;
   if (h.goal.kind === 'weekly') {
-    const times = h.goal.times;
     let w = weekStart(today);
-    let n = doneInWeek(h, w) >= times ? 1 : 0; // this week only counts once met; it can't break the streak yet
-    w = addDays(w, -7);
-    while (w >= weekStart(h.created) && doneInWeek(h, w) >= times) {
-      n++;
-      w = addDays(w, -7);
+    if (weekIs(h, w) === 'met') n++; // this week only counts once met; it can't break the streak yet
+    for (w = addDays(w, -7); w >= weekStart(from); w = addDays(w, -7)) {
+      const is = weekIs(h, w);
+      if (is === 'missed') break;
+      if (is === 'met') n++;
     }
     return { n, unit: 'week' };
   }
-  let n = 0;
-  let d = today;
-  if (!done(h, d)) d = addDays(d, -1); // today isn't over yet
-  for (; d >= h.created; d = addDays(d, -1)) {
+  // today isn't over yet
+  for (let d = done(h, today) ? today : addDays(today, -1); d >= from; d = addDays(d, -1)) {
     if (!scheduled(h, d)) continue;
     if (!done(h, d)) break;
     n++;
@@ -68,16 +108,18 @@ export function streak(h: Habit, today: string): { n: number; unit: 'day' | 'wee
 
 /** Longest streak ever, same rules. */
 export function best(h: Habit, today: string): number {
+  const from = countFrom(h);
   let bestN = 0;
   let run = 0;
   if (h.goal.kind === 'weekly') {
-    for (let w = weekStart(h.created); w <= weekStart(today); w = addDays(w, 7)) {
-      if (doneInWeek(h, w) >= h.goal.times) bestN = Math.max(bestN, ++run);
-      else if (w < weekStart(today)) run = 0;
+    for (let w = weekStart(from); w <= weekStart(today); w = addDays(w, 7)) {
+      const is = weekIs(h, w);
+      if (is === 'met') bestN = Math.max(bestN, ++run);
+      else if (is === 'missed' && w < weekStart(today)) run = 0;
     }
     return bestN;
   }
-  for (let d = h.created; d <= today; d = addDays(d, 1)) {
+  for (let d = from; d <= today; d = addDays(d, 1)) {
     if (!scheduled(h, d)) continue;
     if (done(h, d)) bestN = Math.max(bestN, ++run);
     else if (d < today) run = 0;
@@ -87,16 +129,16 @@ export function best(h: Habit, today: string): number {
 
 /** Share of chances taken in the last `days` days: scheduled days for daily habits, weeks for weekly ones. */
 export function rate(h: Habit, today: string, days = 30): number {
-  const from = [addDays(today, -(days - 1)), h.created].sort()[1]!;
+  const from = [addDays(today, -(days - 1)), countFrom(h)].sort()[1]!;
   let hit = 0;
   let chances = 0;
   if (h.goal.kind === 'weekly') {
     // share of weeks that met the goal; the current week counts only once it has
     for (let w = weekStart(from); w <= weekStart(today); w = addDays(w, 7)) {
-      const met = doneInWeek(h, w) >= h.goal.times;
-      if (w === weekStart(today) && !met) continue;
+      const is = weekIs(h, w);
+      if (is === 'off' || (is === 'missed' && w === weekStart(today))) continue;
       chances++;
-      if (met) hit++;
+      if (is === 'met') hit++;
     }
     return chances ? hit / chances : 0;
   }
@@ -109,9 +151,25 @@ export function rate(h: Habit, today: string, days = 30): number {
   return chances ? hit / chances : 0;
 }
 
+/** How often it gets done on each weekday (0 = Sunday), or null for days it's never been due. Last 12 weeks. */
+export function byWeekday(h: Habit, today: string): (number | null)[] {
+  const hit = Array<number>(7).fill(0);
+  const all = Array<number>(7).fill(0);
+  for (let d = [addDays(today, -84), countFrom(h)].sort()[1]!; d < today; d = addDays(d, 1)) {
+    if (!scheduled(h, d)) continue;
+    const w = parse(d).getDay();
+    all[w]!++;
+    if (done(h, d)) hit[w]!++;
+  }
+  return all.map((n, i) => (n ? hit[i]! / n : null));
+}
+
+/** Mark a day as not counting, or take that back. */
+export const toggleSkip = (h: Habit, k: string): Habit => ({ ...h, skips: skipped(h, k) ? h.skips!.filter((d) => d !== k) : [...(h.skips ?? []), k] });
+
 /** Whether the habit still needs doing today (for the Today list). */
 export function due(h: Habit, today: string): boolean {
-  if (h.archived || done(h, today)) return false;
+  if (h.archived || done(h, today) || skipped(h, today)) return false;
   if (h.goal.kind === 'weekly') return doneInWeek(h, today) < h.goal.times;
   return scheduled(h, today);
 }
@@ -119,7 +177,7 @@ export function due(h: Habit, today: string): boolean {
 /** Add to (or set) today's amount. Yes/no habits toggle. */
 export function bump(h: Habit, k: string, by = 1): Habit {
   const cur = h.log[k] ?? 0;
-  const next = h.target === 1 ? (cur >= 1 ? 0 : 1) : Math.max(0, cur + by);
+  const next = ruleOn(h, k).target === 1 ? (cur >= 1 ? 0 : 1) : Math.max(0, cur + by);
   const log = { ...h.log };
   if (next) log[k] = next;
   else delete log[k];
