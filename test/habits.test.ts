@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { addDays, best, bump, done, doneInWeek, due, goalText, heatmap, rate, streak, weekStart, type Habit } from '../src/lib/habits';
+import { addDays, best, bump, byWeekday, changeGoal, done, doneInWeek, due, goalText, heatmap, rate, streak, weekStart, type Habit } from '../src/lib/habits';
+import { scheduled as isScheduled, toggleSkip } from '../src/lib/habits';
+import { toCsv, toIcs, validate } from '../src/lib/store';
 
 // 2026-12-04 is a Friday
 const T = '2026-12-04';
@@ -76,5 +78,86 @@ describe('amounts', () => {
     expect(m).toHaveLength(4);
     expect(m[3]![0]).toBe('2026-11-30');
     expect(m[3]![6]).toBe('2026-12-06');
+  });
+});
+
+describe('changing a goal', () => {
+  it("doesn't rewrite the days already done", () => {
+    const h = habit({ created: '2026-12-01', log: logged('2026-12-01', '2026-12-02', '2026-12-03') });
+    const more = changeGoal(h, h.goal, 8, T);
+    expect(streak(more, T).n).toBe(3); // a target of 8 would have wiped these out
+    expect(best(more, T)).toBe(3);
+    expect(streak({ ...more, log: { ...more.log, [T]: 1 } }, T).n).toBe(3); // 1 of 8 today isn't done yet
+    expect(streak({ ...more, log: { ...more.log, [T]: 8 } }, T).n).toBe(4);
+  });
+  it('keeps the old rest days too', () => {
+    const h = habit({ created: '2026-11-28', goal: { kind: 'days', days: [1, 2, 3, 4, 5] }, log: logged('2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03') });
+    const daily = changeGoal(h, { kind: 'days', days: [0, 1, 2, 3, 4, 5, 6] }, 1, T);
+    expect(isScheduled(daily, '2026-11-29')).toBe(false); // a Sunday, before the change
+    expect(isScheduled(daily, '2026-12-06')).toBe(true);
+  });
+  it('starts the streak afresh when switching between days and times a week', () => {
+    const h = habit({ created: '2026-11-01', log: logged('2026-12-03') });
+    const weekly = changeGoal(h, { kind: 'weekly', times: 3 }, 1, T);
+    expect(streak(weekly, T)).toEqual({ n: 0, unit: 'week' });
+    expect(rate(weekly, T)).toBe(0);
+  });
+  it('remembers one old goal per day, and nothing for one made today', () => {
+    const fresh = habit({ created: T });
+    expect(changeGoal(fresh, fresh.goal, 5, T).past).toBeUndefined();
+    const h = habit({ created: '2026-11-01' });
+    expect(changeGoal(changeGoal(h, h.goal, 5, T), h.goal, 6, T).past).toHaveLength(1);
+    expect(changeGoal(h, h.goal, h.target, T)).toBe(h);
+  });
+});
+
+describe('skipping', () => {
+  it('protects a streak without adding to it', () => {
+    const h = habit({ created: '2026-12-01', log: logged('2026-12-01', '2026-12-03') });
+    expect(streak(h, T).n).toBe(1);
+    const s = toggleSkip(h, '2026-12-02');
+    expect(streak(s, T).n).toBe(2);
+    expect(rate(s, T)).toBe(1);
+    expect(due(toggleSkip(h, T), T)).toBe(false);
+    expect(streak(toggleSkip(s, '2026-12-02'), T).n).toBe(1);
+  });
+  it('lowers a weekly goal, and a week away neither counts nor breaks it', () => {
+    let h = habit({ created: '2026-11-09', goal: { kind: 'weekly', times: 3 }, log: logged('2026-11-09', '2026-11-10', '2026-11-11', '2026-11-23', '2026-11-24', '2026-11-25') });
+    expect(streak(h, T).n).toBe(1);
+    for (let i = 16; i <= 22; i++) h = toggleSkip(h, `2026-11-${i}`);
+    expect(streak(h, T).n).toBe(2);
+  });
+  it("doesn't count a part-week at the start as missed", () => {
+    const h = habit({ created: '2026-11-28', goal: { kind: 'weekly', times: 3 }, log: logged('2026-11-30', '2026-12-01', '2026-12-02') });
+    expect(rate(h, T)).toBe(1);
+  });
+});
+
+describe('patterns and exports', () => {
+  it('shows how each weekday goes', () => {
+    const h = habit({ created: '2026-11-30', log: logged('2026-11-30', '2026-12-02') }); // Mon and Wed
+    expect(byWeekday(h, T)).toEqual([null, 1, 0, 1, 0, null, null]);
+  });
+  it('writes a safe spreadsheet', () => {
+    expect(toCsv([habit({ name: '=1+1', log: logged('2026-12-01') })])).toBe(`Date,"'=1+1"\r\n2026-12-01,1\r\n`);
+  });
+  it('writes weekly calendar reminders that start on one of the days', () => {
+    const text = toIcs([habit({ name: 'Gym; legs', remind: '18:30', goal: { kind: 'days', days: [1, 3] } }), habit({ name: 'No time set' })], T); // T is a Friday
+    expect(text).toContain('DTSTART:20261207T183000');
+    expect(text).toContain('RRULE:FREQ=WEEKLY;BYDAY=MO,WE');
+    expect(text).toContain('SUMMARY:Gym\\; legs');
+    expect(text).not.toContain('No time set');
+  });
+});
+
+describe('backups', () => {
+  it('refuses a goal with no days, which would have hung the page', () => {
+    expect(() => validate([{ ...habit(), goal: { kind: 'days', days: [] } }])).toThrow('damaged');
+    expect(() => validate({})).toThrow("isn't a Habits backup");
+  });
+  it('repairs what it can', () => {
+    const [h] = validate([{ id: 'a', name: 'x', goal: { kind: 'weekly' }, log: { '2026-12-01': 1, nope: 1, '2026-12-02': 'x' }, created: '' }]);
+    expect(h).toMatchObject({ goal: { kind: 'weekly', times: 3 }, target: 1, notes: {}, log: { '2026-12-01': 1 }, created: '2026-12-01' });
+    expect(Object.keys(h!.log)).toHaveLength(1);
   });
 });
